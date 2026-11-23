@@ -24,6 +24,19 @@ LOCAL_SYSTEM = (
     "Если в фактах нет ответа, напиши: «в базе знаний не найдено»."
 )
 
+MAP_SYSTEM = (
+    "Ты помогаешь ответить на обзорный вопрос по сводке одного фрагмента графа знаний сервисной службы. "
+    "Дай частичный ответ только по этой сводке и оцени его полезность для вопроса целым числом от 0 до 10. "
+    "Если в сводке нет ничего полезного для вопроса, верни score 0. Числа и коды переписывай точно. "
+    'Ответ – JSON вида {"answer": "...", "score": 7}.'
+)
+
+REDUCE_SYSTEM = (
+    "Ты ассистент диспетчера сервисной службы компании «ПолярТех». Ниже частичные ответы на обзорный вопрос, "
+    "полученные по разным фрагментам графа знаний, с оценкой полезности. Объедини их в один краткий ответ. "
+    "Если частичные ответы приводят числа, сравнивай их и называй лидера. Не добавляй фактов, которых нет "
+    "в частичных ответах. Если ответа нет, напиши: «в базе знаний не найдено»."
+)
 
 
 def local_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
@@ -63,8 +76,43 @@ def global_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
     Шаг reduce: частичные ответы с оценкой выше 0 объединяются в итоговый ответ.
     Если таких ответов нет, возвращается `Answer(..., refused=True)`.
     """
-    # TODO: частичные ответы по сводкам, объединение
-    raise NotImplementedError("Реализуйте global_search")
+    partial: list[tuple[int, str, list[str]]] = []
+    for community in kb.communities:
+        if not community.summary:
+            continue
+        reply = llm.chat(
+            [
+                {"role": "system", "content": MAP_SYSTEM},
+                {"role": "user", "content": f"Сводка фрагмента:\n{community.summary}\n\nВопрос: {question}"},
+            ],
+            json_schema=MAP_SCHEMA,
+            max_tokens=300,
+        )
+        parsed = _parse_map(reply.content)
+        if parsed and parsed[1] > 0:
+            partial.append((parsed[1], parsed[0], community.nodes))
+    if not partial:
+        return Answer(NOT_FOUND, refused=True)
+    partial.sort(key=lambda item: -item[0])
+    listed = "\n".join(f"- (оценка {score}) {text}" for score, text, _ in partial)
+    reply = llm.chat(
+        [
+            {"role": "system", "content": REDUCE_SYSTEM},
+            {"role": "user", "content": f"Частичные ответы:\n{listed}\n\nВопрос: {question}"},
+        ]
+    )
+    best = partial[0][0]
+    sources = _documents(
+        chunk
+        for score, _, nodes in partial
+        if score == best
+        for node in nodes
+        if node in kb.graph
+        for chunk in kb.graph.nodes[node].get("sources", [])
+    )
+    return Answer(reply.content, sources=sources, facts=[text for _, text, _ in partial], refused=False)
+
+
 def _anchors(question: str, kb: KnowledgeBase) -> list[str] | None:
     """Узлы графа, названные в вопросе. None, если назван код, которого в графе нет."""
     anchors: list[str] = []
@@ -158,3 +206,15 @@ def _documents(chunk_ids) -> list[str]:
 def _says_not_found(text: str) -> bool:
     return "не найдено" in text.lower()
 
+
+def _parse_map(content: str) -> tuple[str, int] | None:
+    try:
+        data = json.loads(content)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("answer"), str):
+        return None
+    score = data.get("score")
+    if isinstance(score, bool) or not isinstance(score, int | float):
+        return None
+    return data["answer"], max(0, min(10, int(score)))
