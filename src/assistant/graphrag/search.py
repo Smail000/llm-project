@@ -2,10 +2,11 @@
 
 import json
 from itertools import combinations
+
 import networkx as nx
+
 from assistant.infra.grounding import code_type, find_codes, find_names
 from assistant.infra.llm import LLMClient
-from assistant.infra.schemas import Answer, KnowledgeBase
 from assistant.infra.schemas import MAP_SCHEMA, Answer, KnowledgeBase
 
 NOT_FOUND = "В базе знаний не найдено."

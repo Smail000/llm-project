@@ -1,9 +1,10 @@
 """Извлечение сущностей и связей из чанка. Требование FR-1."""
 
 import json
+import re
 
 from assistant.infra.config import vocabulary
-from assistant.infra.grounding import CODE_TYPES, canonical_name, find_codes
+from assistant.infra.grounding import CODE_TYPES, canonical_name, code_type, find_codes
 from assistant.infra.llm import LLMClient
 from assistant.infra.schemas import EXTRACTION_SCHEMA, Chunk, Entity, ExtractionResult, Relation
 
@@ -29,13 +30,25 @@ SYSTEM = """Ты извлекаешь граф знаний из докумен�
 - Part SUPPLIED_BY Supplier – деталь поставляет поставщик
 - Model FAILED Component – в отчёте о выезде зафиксирован отказ узла этой модели
 
+Правила по видам документов. Не пропускай строки списков:
+- Руководство, раздел «Состав узлов». Для КАЖДОЙ строки «узел – деталь P-xxxx, поставщик «X»» добавь три связи:
+  Model HAS_PART Part (модель – та, о которой руководство), Part IS_A Component, Part SUPPLIED_BY Supplier.
+  Фраза «входит в линейку» даёт Model BELONGS_TO ProductLine.
+- Руководство, раздел кодов ошибок. Для КАЖДОГО кода: ErrorCode INDICATES Component.
+- Бюллетень. Part REPLACED_BY Part от старой детали к новой. Обе детали связаны с узлом через Part IS_A Component,
+  поставщик новой детали – Part SUPPLIED_BY Supplier.
+- Отчёт о выезде. Отказавший узел и модель: Model FAILED Component. Код на панели: ErrorCode INDICATES Component.
+- Регламент. ErrorCode FIXED_BY Procedure.
+
 Номера бюллетеней и отчётов (SB-2025-03, R-2025-017) – это имена документов, не сущности.
 Если в тексте нет сущностей схемы, верни пустые списки."""
 
-EXAMPLE_TEXT = """# Сервисный бюллетень SB-2025-99
-
-Деталь P-2054 (компрессор) снята с производства. Вместо неё устанавливается деталь P-2054B.
-Поставщик детали P-2054B – «КомпрессорМаш»."""
+EXAMPLE_TEXT = (
+    "# Сервисный бюллетень SB-2025-99\n\n"
+    "В модели AR-990 установлена деталь P-2054 (компрессор). "
+    "Деталь P-2054 снята с производства. Вместо неё устанавливается деталь P-2054B.\n"
+    "Поставщик детали P-2054B – «КомпрессорМаш»."
+)
 
 # Раздел «Состав узлов» руководства даёт около 25 связей, в 1024 токена такой JSON не помещается.
 # Вместе с запросом (около 1200 токенов) ответ должен уложиться в контекст Ollama по умолчанию, 4096.
@@ -51,12 +64,14 @@ def _example_relation(*values: str) -> dict:
 
 EXAMPLE_REPLY = {
     "entities": [
+        {"type": "Model", "name": "AR-990"},
         {"type": "Part", "name": "P-2054"},
         {"type": "Part", "name": "P-2054B"},
         {"type": "Component", "name": "компрессор"},
         {"type": "Supplier", "name": "КомпрессорМаш"},
     ],
     "relations": [
+        _example_relation("Model", "AR-990", "HAS_PART", "Part", "P-2054"),
         _example_relation("Part", "P-2054", "REPLACED_BY", "Part", "P-2054B"),
         _example_relation("Part", "P-2054", "IS_A", "Component", "компрессор"),
         _example_relation("Part", "P-2054B", "IS_A", "Component", "компрессор"),
@@ -133,14 +148,50 @@ def _ground(chunk: Chunk, raw_entities: list[dict], raw_relations: list[dict]) -
             dropped += 1
         else:
             entities.setdefault(entity.node_id, entity)
+    models = [Entity("Model", code) for code in sorted(codes) if code_type(code) == "Model"]
     for item in raw_relations:
         subject = resolve(item["subject_type"], item["subject"])
         obj = resolve(item["object_type"], item["object"])
-        relation = Relation(subject, item["type"], obj) if subject and obj else None
-        if relation is None or not relation.matches_schema() or subject == obj:
+        candidates = _repaired(Relation(subject, item["type"], obj), models, chunk.text) if subject and obj else []
+        valid = [r for r in candidates if r.matches_schema() and r.subject != r.object]
+        if not valid:
             dropped += 1
             continue
-        relations.setdefault((subject.node_id, relation.type, obj.node_id), relation)
-        for end in (subject, obj):
-            entities.setdefault(end.node_id, end)
+        for relation in valid:
+            relations.setdefault((relation.subject.node_id, relation.type, relation.object.node_id), relation)
+            for end in (relation.subject, relation.object):
+                entities.setdefault(end.node_id, end)
     return ExtractionResult(chunk.chunk_id, chunk.doc_id, list(entities.values()), list(relations.values()), dropped)
+
+
+def _first_mention(code: str, text: str) -> int | None:
+    """Позиция первого упоминания кода в тексте. P-1042 не находится внутри P-1042B."""
+    match = re.search(rf"(?<![\w-]){re.escape(code)}(?![\w-])", text)
+    return match.start() if match else None
+
+
+def _repaired(relation: Relation, models: list[Entity], text: str) -> list[Relation]:
+    """Исправляет типичную ошибку 4B-модели: перепутанное направление связи.
+
+    Типы концов каждой связи в схеме различимы, поэтому если связь с переставленными концами
+    соответствует схеме, она восстанавливается. Если «узел HAS_PART деталь» написан вместо «модель HAS_PART деталь»
+    и в чанке назван ровно один код модели, начало заменяется этой моделью, а сам факт «деталь этого узла» даёт
+    ещё и «деталь IS_A узел». У REPLACED_BY оба конца – детали, и схема направление не проверяет:
+    в бюллетене старая деталь названа раньше новой, по этому порядку направление и сверяется.
+    Остальное возвращается как есть и отбрасывается проверкой схемы.
+    """
+    if relation.type == "REPLACED_BY" and relation.matches_schema():
+        old, new = _first_mention(relation.subject.name, text), _first_mention(relation.object.name, text)
+        if old is not None and new is not None and old > new:
+            return [Relation(relation.object, relation.type, relation.subject)]
+    if relation.matches_schema():
+        return [relation]
+    swapped = Relation(relation.object, relation.type, relation.subject)
+    if swapped.matches_schema():
+        return [swapped]
+    if relation.type == "HAS_PART" and relation.object.type == "Part" and len(models) == 1:
+        repaired = [Relation(models[0], relation.type, relation.object)]
+        if relation.subject.type == "Component":
+            repaired.append(Relation(relation.object, "IS_A", relation.subject))
+        return repaired
+    return [relation]
